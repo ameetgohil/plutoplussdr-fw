@@ -1,5 +1,5 @@
 
-VIVADO_VERSION ?= 2023.2
+VIVADO_VERSION ?= 2025.2
 
 # Use Buildroot External Linaro GCC 7.3-2018.05 arm-linux-gnueabihf Toolchain
 CROSS_COMPILE = arm-linux-gnueabihf-
@@ -7,7 +7,7 @@ TOOLS_PATH = PATH="$(CURDIR)/buildroot/output/host/bin:$(CURDIR)/buildroot/outpu
 TOOLCHAIN = $(CURDIR)/buildroot/output/host/bin/$(CROSS_COMPILE)gcc
 
 NCORES = $(shell grep -c ^processor /proc/cpuinfo)
-VIVADO_SETTINGS ?= /opt/Xilinx/Vivado/$(VIVADO_VERSION)/settings64.sh
+VIVADO_SETTINGS ?= /opt/amd/$(VIVADO_VERSION)/Vivado/settings64.sh
 VSUBDIRS = hdl buildroot linux u-boot-xlnx
 
 VERSION=$(shell git describe --abbrev=4 --dirty --always --tags)
@@ -17,8 +17,11 @@ HAVE_VIVADO= $(shell bash -c "source $(VIVADO_SETTINGS) > /dev/null 2>&1 && viva
 XSA_URL ?= http://github.com/analogdevicesinc/plutosdr-fw/releases/download/${LATEST_TAG}/system_top.xsa
 
 ifeq (1, ${HAVE_VIVADO})
-	VIVADO_INSTALL= $(shell bash -c "source $(VIVADO_SETTINGS) > /dev/null 2>&1 && vivado -version | head -1 | awk '{print $2}'")
-	ifeq (, $(findstring $(VIVADO_VERSION), $(VIVADO_INSTALL)))
+	VIVADO_INSTALL= $(shell bash -c "source $(VIVADO_SETTINGS) > /dev/null 2>&1 && vivado -version | head -1 | awk '{print $$2}'")
+	# Strip 'v' from versions for comparison if present
+	VIVADO_VERSION_STRIPPED = $(patsubst v%,%,$(VIVADO_VERSION))
+	VIVADO_INSTALL_STRIPPED = $(patsubst v%,%,$(VIVADO_INSTALL))
+	ifeq (, $(findstring $(VIVADO_VERSION_STRIPPED), $(VIVADO_INSTALL_STRIPPED)))
 $(warning *** This repository has only been tested with $(VIVADO_VERSION),)
 $(warning *** and you have $(VIVADO_INSTALL))
 $(warning *** Please 1] set the path to Vivado $(VIVADO_VERSION) OR)
@@ -28,7 +31,7 @@ $(error "      3] export VIVADO_VERSION=v20xx.x")
 endif
 
 TARGET ?= pluto
-SUPPORTED_TARGETS:=pluto sidekiqz2
+SUPPORTED_TARGETS:=pluto sidekiqz2 libre
 
 # Include target specific constants
 include scripts/$(TARGET).mk
@@ -37,12 +40,14 @@ ifeq (, $(shell which dfu-suffix))
 $(warning "No dfu-utils in PATH consider doing: sudo apt-get install dfu-util")
 TARGETS = build/$(TARGET).frm
 ifeq (1, ${HAVE_VIVADO})
-TARGETS += build/boot.frm jtag-bootstrap
+JTAG_BOOTSTRAP_ZIP = build/$(ZIP_ARCHIVE_PREFIX)-jtag-bootstrap-$(VERSION).zip
+TARGETS += build/boot.frm $(JTAG_BOOTSTRAP_ZIP)
 endif
 else
 TARGETS = build/$(TARGET).dfu build/uboot-env.dfu build/$(TARGET).frm
 ifeq (1, ${HAVE_VIVADO})
-TARGETS += build/boot.dfu build/boot.frm jtag-bootstrap
+JTAG_BOOTSTRAP_ZIP = build/$(ZIP_ARCHIVE_PREFIX)-jtag-bootstrap-$(VERSION).zip
+TARGETS += build/boot.dfu build/boot.frm $(JTAG_BOOTSTRAP_ZIP)
 endif
 endif
 
@@ -91,12 +96,17 @@ build/uboot-env.bin: build/uboot-env.txt
 linux/arch/arm/boot/zImage: TOOLCHAIN
 	$(TOOLS_PATH) make -C linux ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zynq_$(TARGET)_defconfig
 	$(TOOLS_PATH) make -C linux -j $(NCORES) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zImage UIMAGE_LOADADDR=0x8000
+	$(TOOLS_PATH) make -C linux -j $(NCORES) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) uImage UIMAGE_LOADADDR=0x8000
 
 
 .PHONY: linux/arch/arm/boot/zImage
+.PHONY: linux/arch/arm/boot/uImage
 
 
 build/zImage: linux/arch/arm/boot/zImage | build
+	cp $< $@
+
+build/uImage: linux/arch/arm/boot/uImage  | build
 	cp $< $@
 
 ### Device Tree ###
@@ -130,10 +140,12 @@ build/rootfs.cpio.gz: buildroot/output/images/rootfs.cpio.gz | build
 build/$(TARGET).itb: u-boot-xlnx/tools/mkimage build/zImage build/rootfs.cpio.gz $(TARGET_DTS_FILES) build/system_top.bit
 	u-boot-xlnx/tools/mkimage -f scripts/$(TARGET).its $@
 
-build/system_top.xsa:  | build
+build/system_top.xsa build/ps7_init.tcl:  | build
 ifeq (1, ${HAVE_VIVADO})
-	bash -c "source $(VIVADO_SETTINGS) && make -C hdl/projects/$(TARGET) && cp hdl/projects/$(TARGET)/$(TARGET).sdk/system_top.xsa $@"
-	unzip -l $@ | grep -q ps7_init || cp hdl/projects/$(TARGET)/$(TARGET).srcs/sources_1/bd/system/ip/system_sys_ps7_0/ps7_init* build/
+	bash -c "source $(VIVADO_SETTINGS) && export REQUIRED_VIVADO_VERSION=$(VIVADO_VERSION) && export ADI_IGNORE_VERSION_CHECK=1 && make -C hdl/projects/$(TARGET) && cp hdl/projects/$(TARGET)/$(TARGET).sdk/system_top.xsa build/system_top.xsa"
+	unzip -l build/system_top.xsa | grep -q ps7_init || ( \
+		cp hdl/projects/$(TARGET)/$(TARGET).srcs/sources_1/bd/system/ip/system_sys_ps7_0/ps7_init* build/ 2>/dev/null || \
+		cp hdl/projects/$(TARGET)/$(TARGET).gen/sources_1/bd/system/ip/system_sys_ps7_0/ps7_init* build/ 2>/dev/null || true )
 else ifneq ($(XSA_FILE),)
 	cp $(XSA_FILE) $@
 else ifneq ($(XSA_URL),)
@@ -145,14 +157,14 @@ endif
 build/sdk/fsbl/Release/fsbl.elf build/system_top.bit : build/system_top.xsa
 	rm -Rf build/sdk
 ifeq (1, ${HAVE_VIVADO})
-	bash -c "source $(VIVADO_SETTINGS) && xsct scripts/create_fsbl_project.tcl"
+	bash -c "source $(VIVADO_SETTINGS) && export REQUIRED_VIVADO_VERSION=$(VIVADO_VERSION) && export ADI_IGNORE_VERSION_CHECK=1 && xsct scripts/create_fsbl_project.tcl"
 else
 	unzip -o build/system_top.xsa system_top.bit -d build
 endif
 
 build/boot.bin: build/sdk/fsbl/Release/fsbl.elf build/u-boot.elf
 	@echo img:{[bootloader] $^ } > build/boot.bif
-	bash -c "source $(VIVADO_SETTINGS) && bootgen -image build/boot.bif -w -o $@"
+	bash -c "source $(VIVADO_SETTINGS) && export REQUIRED_VIVADO_VERSION=$(VIVADO_VERSION) && export ADI_IGNORE_VERSION_CHECK=1 && bootgen -image build/boot.bif -w -o $@"
 
 ### MSD update firmware file ###
 
@@ -186,6 +198,27 @@ clean:
 	make -C hdl clean
 	rm -f $(notdir $(wildcard build/*))
 	rm -rf build/*
+	rm -rf build_sdimg
+
+overclock: build/sdk/fsbl/Release/fsbl.elf
+	test -n "$(OVERCLOCK_CPU_MULT)"  # Check environment veriable OVERCLOCK_CPU_MULT for overclock.
+	test -n "$(OVERCLOCK_DDR_MULT)"  # Check environment veriable OVERCLOCK_DDR_MULT for overclock.
+	bash -c "source $(VIVADO_SETTINGS) && export REQUIRED_VIVADO_VERSION=$(VIVADO_VERSION) && export ADI_IGNORE_VERSION_CHECK=1 && ./overclock.sh $(OVERCLOCK_CPU_MULT) $(OVERCLOCK_DDR_MULT)"
+
+SDIMGDIR = $(CURDIR)/build_sdimg
+sdimg: build/
+	mkdir -p $(SDIMGDIR)
+	cp build/sdk/fsbl/Release/fsbl.elf 	$(SDIMGDIR)/fsbl.elf
+	cp build/sdk/system_top/hw/system_top.bit 	$(SDIMGDIR)/system_top.bit
+	cp build/u-boot.elf 			$(SDIMGDIR)/u-boot.elf
+	cp $(CURDIR)/linux/arch/arm/boot/uImage	$(SDIMGDIR)/uImage
+	cp build/zynq-$(TARGET).dtb 	$(SDIMGDIR)/devicetree.dtb
+	cp build/uboot-env.txt  		$(SDIMGDIR)/uEnv.txt
+	cp build/rootfs.cpio.gz  		$(SDIMGDIR)/ramdisk.image.gz
+	mkimage -A arm -T ramdisk -C gzip -d $(SDIMGDIR)/ramdisk.image.gz $(SDIMGDIR)/uramdisk.image.gz
+	touch 	$(SDIMGDIR)/boot.bif
+	echo "img : {[bootloader] $(SDIMGDIR)/fsbl.elf  $(SDIMGDIR)/system_top.bit  $(SDIMGDIR)/u-boot.elf}" >  $(SDIMGDIR)/boot.bif
+	bash -c "source $(VIVADO_SETTINGS) && export REQUIRED_VIVADO_VERSION=$(VIVADO_VERSION) && export ADI_IGNORE_VERSION_CHECK=1 && bootgen -image $(SDIMGDIR)/boot.bif -o i $(SDIMGDIR)/BOOT.bin"
 
 zip-all: $(TARGETS)
 	zip -j build/$(ZIP_ARCHIVE_PREFIX)-fw-$(VERSION).zip $^
@@ -213,9 +246,11 @@ dfu-ram: build/$(TARGET).dfu
 	dfu-util -D build/$(TARGET).dfu -a firmware.dfu
 	dfu-util -e
 
-jtag-bootstrap: build/u-boot.elf build/ps7_init.tcl build/system_top.bit scripts/run.tcl scripts/run-xsdb.tcl
+$(JTAG_BOOTSTRAP_ZIP): build/u-boot.elf build/ps7_init.tcl build/system_top.bit scripts/run.tcl scripts/run-xsdb.tcl
 	$(TOOLS_PATH) $(CROSS_COMPILE)strip build/u-boot.elf
-	zip -j build/$(ZIP_ARCHIVE_PREFIX)-$@-$(VERSION).zip $^
+	zip -j $@ $^
+
+jtag-bootstrap: $(JTAG_BOOTSTRAP_ZIP)
 
 sysroot: buildroot/output/images/rootfs.cpio.gz
 	tar czfh build/sysroot-$(VERSION).tar.gz --hard-dereference --exclude=usr/share/man --exclude=dev --exclude=etc -C buildroot/output staging

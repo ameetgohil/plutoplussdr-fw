@@ -1,0 +1,1 @@
+img : {[bootloader] /home/qubits/proj/libresdr/plutosdr-fw/build_sdimg/fsbl.elf  /home/qubits/proj/libresdr/plutosdr-fw/build_sdimg/system_top.bit  /home/qubits/proj/libresdr/plutosdr-fw/build_sdimg/u-boot.elf}
